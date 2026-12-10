@@ -86,6 +86,52 @@ app.post('/exports', async (request, reply) => {
     return reply.code(201).send({ id, createdAt });
 });
 
+app.get('/exports/file', async (request, reply) => {
+    const query = request.query as { path?: unknown };
+    if (typeof query.path !== 'string' || query.path.trim().length === 0) {
+        return reply.code(400).send({ error: 'Missing required query parameter: path' });
+    }
+
+    const normalized = path.normalize(query.path).replace(/^(\.\.[/\\])+/, '');
+    const resolvedBase = path.resolve(GEOJSON_DIR);
+    const resolvedTarget = path.resolve(resolvedBase, normalized);
+
+    if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+        return reply.code(400).send({ error: 'Invalid file path.' });
+    }
+
+    try {
+        const content = await fs.readFile(resolvedTarget, 'utf8');
+        return reply
+            .code(200)
+            .header('Content-Type', 'application/geo+json; charset=utf-8')
+            .send(content);
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+            return reply.code(404).send({ error: 'Export file not found.' });
+        }
+        request.log.error(err);
+        return reply.code(500).send({ error: 'Failed to read export file.' });
+    }
+});
+
+app.get('/exports', async (request) => {
+    const { limit } = request.query as { limit?: string };
+    const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
+
+    const rows = db
+        .prepare(
+            `SELECT id, created_at, feature_count, geometry_types, byte_size, client_session_id, file_path
+             FROM exports
+             ORDER BY created_at DESC
+             LIMIT ?`
+        )
+        .all(parsedLimit);
+
+    return { exports: rows };
+});
+
 const port = Number(process.env.PORT || 3100);
 const host = process.env.HOST || '127.0.0.1';
 
