@@ -9,6 +9,7 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
 
 const app = Fastify({
     bodyLimit: MAX_BODY_BYTES,
+    trustProxy: true,
     logger: true,
 });
 
