@@ -1,0 +1,94 @@
+import Fastify from 'fastify';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { db, GEOJSON_DIR } from './db.js';
+import { validateExportPayload } from './validateGeoJson.js';
+
+const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
+
+const app = Fastify({
+    bodyLimit: MAX_BODY_BYTES,
+    logger: true,
+});
+
+const rateMap = new Map<string, { count: number; resetAt: number }>();
+function isRateLimited(ip: string): boolean {
+    const now = Date.now();
+    const windowMs = 10 * 60 * 1000;
+    const maxReq = 60;
+    const entry = rateMap.get(ip);
+    if (!entry || now > entry.resetAt) {
+        rateMap.set(ip, { count: 1, resetAt: now + windowMs });
+        return false;
+    }
+    entry.count += 1;
+    return entry.count > maxReq;
+}
+
+app.get('/health', async () => ({ ok: true }));
+
+app.post('/exports', async (request, reply) => {
+    if (isRateLimited(request.ip)) {
+        return reply.code(429).send({ error: 'Too many requests' });
+    }
+
+    let meta;
+    try {
+        meta = validateExportPayload(request.body);
+    } catch (err) {
+        return reply.code(400).send({ error: (err as Error).message });
+    }
+
+    const body = request.body as {
+        geojson: { type: 'FeatureCollection'; features: unknown[] };
+        clientSessionId?: unknown;
+    };
+    const rawJson = JSON.stringify(body.geojson);
+    const byteSize = Buffer.byteLength(rawJson, 'utf8');
+
+    if (byteSize > MAX_BODY_BYTES) {
+        return reply.code(413).send({ error: 'Export payload exceeds size limit.' });
+    }
+
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const dateFolder = createdAt.slice(0, 10);
+    const relativePath = path.join(dateFolder, `${id}.geojson`);
+    const fullPath = path.join(GEOJSON_DIR, relativePath);
+
+    await fs.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.writeFile(fullPath, rawJson, 'utf8');
+
+    const clientSessionId =
+        typeof body.clientSessionId === 'string' && body.clientSessionId.length <= 128
+            ? body.clientSessionId
+            : null;
+    const userAgent = request.headers['user-agent']?.slice(0, 256) ?? null;
+
+    db.prepare(`
+        INSERT INTO exports (
+            id, created_at, feature_count, geometry_types, byte_size,
+            client_session_id, user_agent, file_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+        id,
+        createdAt,
+        meta.featureCount,
+        JSON.stringify(meta.geometryTypes),
+        byteSize,
+        clientSessionId,
+        userAgent,
+        relativePath
+    );
+
+    return reply.code(201).send({ id, createdAt });
+});
+
+const port = Number(process.env.PORT || 3100);
+const host = process.env.HOST || '127.0.0.1';
+
+app.listen({ port, host }).catch((err) => {
+    app.log.error(err);
+    process.exit(1);
+});
