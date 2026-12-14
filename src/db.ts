@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -24,12 +25,11 @@ db.exec(`
     CREATE INDEX IF NOT EXISTS idx_exports_created_at ON exports(created_at);
 
     CREATE TABLE IF NOT EXISTS visitors (
-                                            visitor_id TEXT PRIMARY KEY,
+                                            client_session_id TEXT PRIMARY KEY,
                                             first_seen_at TEXT NOT NULL,
                                             last_seen_at TEXT NOT NULL,
                                             last_visit_day TEXT NOT NULL,
-                                            visit_count INTEGER NOT NULL DEFAULT 1,
-                                            last_session_id TEXT
+                                            visit_count INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX IF NOT EXISTS idx_visitors_last_seen ON visitors(last_seen_at);
 
@@ -42,44 +42,47 @@ db.exec(`
 `);
 
 export interface VisitRecordResult {
-    visitorId: string;
+    clientSessionId: string;
     isNewVisitor: boolean;
     isReturningVisitor: boolean;
     visitCount: number;
 }
 
 export function recordVisitorPing(
-    visitorId: string,
     clientSessionId?: string | null,
     sessionCooldownMinutes = 30
 ): VisitRecordResult {
+    const trimmedId = clientSessionId?.trim();
+    const resolvedSessionId = trimmedId && trimmedId.length > 0
+        ? trimmedId.slice(0, 128)
+        : crypto.randomUUID();
+
     const now = new Date();
     const nowIso = now.toISOString();
     const today = nowIso.slice(0, 10); // YYYY-MM-DD (UTC)
 
     const existing = db
         .prepare(
-            `SELECT visitor_id, first_seen_at, last_seen_at, last_visit_day, visit_count, last_session_id
+            `SELECT client_session_id, first_seen_at, last_seen_at, last_visit_day, visit_count
              FROM visitors
-             WHERE visitor_id = ?`
+             WHERE client_session_id = ?`
         )
-        .get(visitorId) as
+        .get(resolvedSessionId) as
         | {
-        visitor_id: string;
+        client_session_id: string;
         first_seen_at: string;
         last_seen_at: string;
         last_visit_day: string;
         visit_count: number;
-        last_session_id: string | null;
     }
         | undefined;
 
     const tx = db.transaction((): VisitRecordResult => {
         if (!existing) {
             db.prepare(
-                `INSERT INTO visitors (visitor_id, first_seen_at, last_seen_at, last_visit_day, visit_count, last_session_id)
-                 VALUES (?, ?, ?, ?, 1, ?)`
-            ).run(visitorId, nowIso, nowIso, today, clientSessionId ?? null);
+                `INSERT INTO visitors (client_session_id, first_seen_at, last_seen_at, last_visit_day, visit_count)
+                 VALUES (?, ?, ?, ?, 1)`
+            ).run(resolvedSessionId, nowIso, nowIso, today);
 
             db.prepare(
                 `INSERT INTO daily_visitor_stats (day, total_visits, unique_visitors, returning_visitors)
@@ -90,7 +93,7 @@ export function recordVisitorPing(
             ).run(today);
 
             return {
-                visitorId,
+                clientSessionId: resolvedSessionId,
                 isNewVisitor: true,
                 isReturningVisitor: false,
                 visitCount: 1,
@@ -109,10 +112,9 @@ export function recordVisitorPing(
             `UPDATE visitors
              SET last_seen_at = ?,
                  last_visit_day = ?,
-                 visit_count = ?,
-                 last_session_id = COALESCE(?, last_session_id)
-             WHERE visitor_id = ?`
-        ).run(nowIso, today, nextVisitCount, clientSessionId ?? null, visitorId);
+                 visit_count = ?
+             WHERE client_session_id = ?`
+        ).run(nowIso, today, nextVisitCount, resolvedSessionId);
 
         if (isNewSession) {
             db.prepare(
@@ -130,7 +132,7 @@ export function recordVisitorPing(
         }
 
         return {
-            visitorId,
+            clientSessionId: resolvedSessionId,
             isNewVisitor: false,
             isReturningVisitor: true,
             visitCount: nextVisitCount,

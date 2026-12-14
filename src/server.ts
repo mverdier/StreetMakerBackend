@@ -6,7 +6,6 @@ import { db, GEOJSON_DIR, recordVisitorPing, getVisitorSummary } from './db.js';
 import { validateExportPayload } from './validateGeoJson.js';
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
-const VISITOR_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 
 const app = Fastify({
     bodyLimit: MAX_BODY_BYTES,
@@ -36,25 +35,19 @@ app.post('/visit', async (request, reply) => {
     }
 
     const body = (request.body ?? {}) as {
-        visitorId?: unknown;
         clientSessionId?: unknown;
     };
-
-    const rawVisitorId = typeof body.visitorId === 'string' ? body.visitorId.trim() : '';
-    const visitorId = VISITOR_ID_REGEX.test(rawVisitorId)
-        ? rawVisitorId
-        : crypto.randomUUID();
 
     const clientSessionId =
         typeof body.clientSessionId === 'string' && body.clientSessionId.trim().length > 0
             ? body.clientSessionId.trim().slice(0, 128)
             : null;
 
-    const result = recordVisitorPing(visitorId, clientSessionId);
+    const result = recordVisitorPing(clientSessionId);
 
     return reply.code(200).send({
         ok: true,
-        visitorId: result.visitorId,
+        clientSessionId: result.clientSessionId,
         isNewVisitor: result.isNewVisitor,
         isReturningVisitor: result.isReturningVisitor,
         visitCount: result.visitCount,
