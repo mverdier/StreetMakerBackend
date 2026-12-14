@@ -2,10 +2,11 @@ import Fastify from 'fastify';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { db, GEOJSON_DIR } from './db.js';
+import { db, GEOJSON_DIR, recordVisitorPing, getVisitorSummary } from './db.js';
 import { validateExportPayload } from './validateGeoJson.js';
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
+const VISITOR_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
 
 const app = Fastify({
     bodyLimit: MAX_BODY_BYTES,
@@ -28,6 +29,42 @@ function isRateLimited(ip: string): boolean {
 }
 
 app.get('/health', async () => ({ ok: true }));
+
+app.post('/visit', async (request, reply) => {
+    if (isRateLimited(request.ip)) {
+        return reply.code(429).send({ error: 'Too many requests' });
+    }
+
+    const body = (request.body ?? {}) as {
+        visitorId?: unknown;
+        clientSessionId?: unknown;
+    };
+
+    const rawVisitorId = typeof body.visitorId === 'string' ? body.visitorId.trim() : '';
+    const visitorId = VISITOR_ID_REGEX.test(rawVisitorId)
+        ? rawVisitorId
+        : crypto.randomUUID();
+
+    const clientSessionId =
+        typeof body.clientSessionId === 'string' && body.clientSessionId.trim().length > 0
+            ? body.clientSessionId.trim().slice(0, 128)
+            : null;
+
+    const result = recordVisitorPing(visitorId, clientSessionId);
+
+    return reply.code(200).send({
+        ok: true,
+        visitorId: result.visitorId,
+        isNewVisitor: result.isNewVisitor,
+        isReturningVisitor: result.isReturningVisitor,
+        visitCount: result.visitCount,
+    });
+});
+
+app.get('/stats/visitors', async (request) => {
+    const { days } = request.query as { days?: string };
+    return getVisitorSummary(Number(days) || 14);
+});
 
 app.post('/exports', async (request, reply) => {
     if (isRateLimited(request.ip)) {
@@ -125,7 +162,7 @@ app.get('/exports', async (request) => {
             `SELECT id, created_at, feature_count, geometry_types, byte_size, client_session_id, file_path
              FROM exports
              ORDER BY created_at DESC
-             LIMIT ?`
+                 LIMIT ?`
         )
         .all(parsedLimit);
 
